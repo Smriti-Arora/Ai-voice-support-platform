@@ -18,5 +18,5 @@ def test_home_endpoint():
     response = client.get("/")
 
     assert response.status_code == 200
-    assert response.json()["status"] == "success"
-    assert response.json()["message"] == "AI Voice Support Platform is running!"
+    assert "text/html" in response.headers["content-type"]
+    assert "<html" in response.text.lower()

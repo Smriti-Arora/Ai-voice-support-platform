@@ -1,0 +1,177 @@
+
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>AI Voice Support</title>
+    <style>
+        body {
+            font-family: Arial, sans-serif;
+            max-width: 650px;
+            margin: 60px auto;
+            padding: 24px;
+            background: #f4f7fb;
+            color: #1f2937;
+        }
+        .panel {
+            background: white;
+            padding: 28px;
+            border-radius: 16px;
+            box-shadow: 0 5px 24px #00000012;
+        }
+        button {
+            padding: 12px 18px;
+            margin: 8px 8px 8px 0;
+            border: 0;
+            border-radius: 8px;
+            cursor: pointer;
+            font-size: 15px;
+        }
+        #startBtn { background: #2563eb; color: white; }
+        #stopBtn { background: #dc2626; color: white; }
+        button:disabled { opacity: 0.45; cursor: not-allowed; }
+        .result {
+            margin-top: 20px;
+            padding: 14px;
+            background: #f3f4f6;
+            border-radius: 8px;
+            min-height: 24px;
+            overflow-wrap: anywhere;
+        }
+        #status { color: #4b5563; }
+    </style>
+</head>
+<body>
+    <div class="panel">
+        <h1>AI Voice Support</h1>
+        <p>Click Start, speak into your microphone, then click Stop.</p>
+
+        <button id="startBtn">🎙️ Start Recording</button>
+        <button id="stopBtn" disabled>⏹ Stop Recording</button>
+
+        <p id="status">Microphone is idle.</p>
+
+        <h3>Recognized text</h3>
+        <div class="result" id="transcript">Your speech will appear here.</div>
+    </div>
+
+
+<script>
+    const startBtn = document.getElementById("startBtn");
+    const stopBtn = document.getElementById("stopBtn");
+    const statusText = document.getElementById("status");
+    const transcript = document.getElementById("transcript");
+
+    let mediaRecorder;
+    let audioChunks = [];
+    let microphoneStream;
+
+    startBtn.addEventListener("click", async () => {
+        try {
+            microphoneStream =
+                await navigator.mediaDevices.getUserMedia({ audio: true });
+
+            audioChunks = [];
+
+            mediaRecorder = new MediaRecorder(microphoneStream);
+
+            mediaRecorder.addEventListener("dataavailable", event => {
+                if (event.data.size > 0) {
+                    audioChunks.push(event.data);
+                }
+            });
+
+            mediaRecorder.addEventListener("stop", async () => {
+                const audioBlob = new Blob(audioChunks, {
+                    type: mediaRecorder.mimeType
+                });
+
+                console.log("Audio chunks:", audioChunks.length);
+                console.log("Audio size:", audioBlob.size, "bytes");
+                console.log("Audio MIME type:", audioBlob.type);
+
+                const audioURL = URL.createObjectURL(audioBlob);
+                const audioPlayer = new Audio(audioURL);
+                audioPlayer.controls = true;
+                document.body.appendChild(audioPlayer);
+
+                microphoneStream.getTracks().forEach(track => track.stop());
+
+                startBtn.disabled = false;
+                stopBtn.disabled = true;
+
+                if (audioBlob.size === 0) {
+                    statusText.textContent =
+                        "No audio captured. Please try again.";
+                    return;
+                }
+
+                statusText.textContent = "Sending audio to Whisper...";
+                transcript.textContent = "Transcribing your speech...";
+
+                try {
+                    const formData = new FormData();
+                    formData.append("audio", audioBlob, "recording.webm");
+
+                    const response = await fetch("/voice/transcribe", {
+                        method: "POST",
+                        body: formData
+                    });
+
+                    const result = await response.json();
+
+                    if (!response.ok) {
+                        throw new Error(
+                            result.detail || "Transcription failed."
+                        );
+                    }
+
+                    transcript.textContent = result.text || "No speech detected.";
+                    statusText.textContent =
+                        "Transcription completed successfully.";
+
+                } catch (error) {
+                    statusText.textContent = "Error: " + error.message;
+                    transcript.textContent =
+                        "Could not transcribe audio.";
+                }
+            });
+
+            console.log("Microphone tracks:", microphoneStream.getAudioTracks().map(track => ({
+                label: track.label,
+                enabled: track.enabled,
+                muted: track.muted,
+                readyState: track.readyState
+            })));
+
+            mediaRecorder.addEventListener("start", () => {
+                console.log("Recording started:", mediaRecorder.state);
+            });
+
+            mediaRecorder.addEventListener("error", event => {
+                console.error("MediaRecorder error:", event.error);
+            });
+
+            mediaRecorder.start();
+            startBtn.disabled = true;
+            stopBtn.disabled = false;
+            statusText.textContent = "Recording... Speak now.";
+            transcript.textContent = "Listening to your speech...";
+
+        } catch (error) {
+            statusText.textContent =
+                "Microphone access failed: " + error.message;
+        }
+    });
+
+    stopBtn.addEventListener("click", () => {
+        if (mediaRecorder && mediaRecorder.state !== "inactive") {
+        console.log("Recording state before stop:", mediaRecorder.state);
+            mediaRecorder.stop();
+        }
+    });
+</script>
+
+</body>
+</html>

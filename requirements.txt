@@ -18,6 +18,8 @@ langgraph
 langchain
 langchain-core
 langchain-openai
+langchain-google-genai
+
 
 # RAG and embeddings
 pgvector
@@ -30,3 +32,4 @@ python-dotenv
 # Testing
 pytest
 pytest-asyncio
+faster-whisper

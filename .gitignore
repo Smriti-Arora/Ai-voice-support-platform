@@ -21,3 +21,15 @@ htmlcov/
 .idea/
 .DS_Store
 Thumbs.db
+
+# Frontend
+frontend/node_modules/
+frontend/dist/
+
+# Audio recordings
+*.m4a
+
+# Local backups
+*_backup.py
+
+*.tsbuildinfo

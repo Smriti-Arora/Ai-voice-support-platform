@@ -9,7 +9,9 @@ from app.core.config import settings
 from app.db.base import Base
 from app.models.ticket import SupportTicket  # noqa: F401
 from app.models.user import User
-
+from app.models.knowledge_document import KnowledgeDocument
+from app.models.appointment import Appointment
+from app.models.doctor import Doctor
 
 config = context.config
 

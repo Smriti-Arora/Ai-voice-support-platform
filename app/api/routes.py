@@ -10,6 +10,18 @@ from app.core.security import hash_password
 from app.schemas.auth import LoginRequest, TokenResponse
 from app.core.security import verify_password, create_access_token
 from app.api.deps import get_current_user
+from app.services.answer_service import (
+    generate_support_answer,
+    LLMConfigurationError,
+)
+from app.agents.support_agent import run_support_agent
+from app.services.document_ingestion import ingest_document
+import os
+import tempfile
+from pathlib import Path
+
+from fastapi import UploadFile, File
+from app.services.speech_to_text import transcribe_audio
 
 router = APIRouter()
 
@@ -42,6 +54,70 @@ class TicketResponse(BaseModel):
     priority: str
 
     model_config = ConfigDict(from_attributes=True)
+
+
+class KnowledgeAskRequest(BaseModel):
+    question: str = Field(min_length=3, max_length=2000)
+    limit: int = Field(default=3, ge=1, le=5)
+    conversation_id: str | None = Field(default=None, min_length=1, max_length=100)
+
+
+class KnowledgeSource(BaseModel):
+    title: str
+    source: str | None = None
+    chunk_index: int
+
+
+class KnowledgeAskResponse(BaseModel):
+    answer: str
+    sources: list[KnowledgeSource]
+    mode: str
+    conversation_id: str
+    intent: str | None = None
+    needs_confirmation: bool = False
+    ui_action: str | None = None
+
+class KnowledgeIngestRequest(BaseModel):
+    title: str = Field(min_length=1, max_length=255)
+    text: str = Field(min_length=1, max_length=100000)
+    source: str | None = Field(default=None, max_length=500)
+
+
+class KnowledgeIngestResponse(BaseModel):
+    message: str
+    title: str
+    chunks_created: int
+
+
+@router.post(
+    "/knowledge/ingest",
+    response_model=KnowledgeIngestResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+def ingest_knowledge(
+    request: KnowledgeIngestRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    try:
+        chunks_created = ingest_document(
+            db=db,
+            title=request.title,
+            text=request.text,
+            source=request.source,
+        )
+
+        return KnowledgeIngestResponse(
+            message="Knowledge document ingested successfully",
+            title=request.title.strip(),
+            chunks_created=chunks_created,
+        )
+
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=str(exc),
+        ) from exc
 
 
 @router.post(
@@ -132,6 +208,7 @@ def health_check():
     return {"status": "healthy"}
 
 
+
 @router.post(
     "/tickets",
     response_model=TicketResponse,
@@ -140,8 +217,12 @@ def health_check():
 def create_ticket(
     ticket_data: TicketCreate,
     db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
 ):
-    ticket = SupportTicket(**ticket_data.model_dump())
+    ticket = SupportTicket(
+        **ticket_data.model_dump(),
+        user_id=current_user.id,
+    )
 
     db.add(ticket)
     db.commit()
@@ -151,16 +232,27 @@ def create_ticket(
 
 
 @router.get("/tickets", response_model=list[TicketResponse])
-def get_tickets(db: Session = Depends(get_db)):
-    return db.query(SupportTicket).order_by(
-        SupportTicket.created_at.desc()
-    ).all()
+def get_tickets(
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    return (
+        db.query(SupportTicket)
+        .filter(SupportTicket.user_id == current_user.id)
+        .order_by(SupportTicket.created_at.desc())
+        .all()
+    )
 
 
 @router.get("/tickets/{ticket_id}", response_model=TicketResponse)
-def get_ticket(ticket_id: int, db: Session = Depends(get_db)):
+def get_ticket(
+    ticket_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
     ticket = db.query(SupportTicket).filter(
-        SupportTicket.id == ticket_id
+        SupportTicket.id == ticket_id,
+        SupportTicket.user_id == current_user.id,
     ).first()
 
     if ticket is None:
@@ -177,9 +269,11 @@ def update_ticket(
     ticket_id: int,
     ticket_data: TicketUpdate,
     db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
 ):
     ticket = db.query(SupportTicket).filter(
-        SupportTicket.id == ticket_id
+        SupportTicket.id == ticket_id,
+        SupportTicket.user_id == current_user.id,
     ).first()
 
     if ticket is None:
@@ -209,9 +303,11 @@ def update_ticket(
 def delete_ticket(
     ticket_id: int,
     db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
 ):
     ticket = db.query(SupportTicket).filter(
-        SupportTicket.id == ticket_id
+        SupportTicket.id == ticket_id,
+        SupportTicket.user_id == current_user.id,
     ).first()
 
     if ticket is None:
@@ -228,3 +324,84 @@ def delete_ticket(
         "ticket_id": ticket_id,
     }
 
+@router.post(
+    "/knowledge/ask",
+    response_model=KnowledgeAskResponse,
+)
+def ask_knowledge(
+    request: KnowledgeAskRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    try:
+        result = run_support_agent(
+            db=db,
+            question=request.question,
+            user_id=current_user.id,
+            limit=request.limit,
+            conversation_id=request.conversation_id,
+        )
+
+        return {
+            "answer": result["answer"],
+            "sources": result["sources"],
+            "mode": result["mode"],
+            "conversation_id": result["conversation_id"],
+            "intent": result.get("intent"),
+            "needs_confirmation": bool(result.get("needs_confirmation", False)),
+            "ui_action": result.get("ui_action"),
+        }
+
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=str(exc),
+        ) from exc
+
+    except LLMConfigurationError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="AI service is not configured. Please contact support.",
+        ) from exc
+
+
+
+@router.post("/voice/transcribe")
+def voice_transcribe(
+    audio: UploadFile = File(...),
+    current_user: User = Depends(get_current_user),
+):
+    allowed_extensions = {".wav", ".mp3", ".m4a", ".ogg", ".webm", ".mp4"}
+    suffix = Path(audio.filename or "").suffix.lower()
+
+    if suffix not in allowed_extensions:
+        raise HTTPException(
+            status_code=415,
+            detail="Unsupported audio format.",
+        )
+
+    temp_path = None
+
+    try:
+        with tempfile.NamedTemporaryFile(
+            suffix=suffix,
+            delete=False,
+        ) as temp_file:
+            temp_path = temp_file.name
+            while chunk := audio.file.read(1024 * 1024):
+                temp_file.write(chunk)
+
+        print("DEBUG AUDIO SIZE:", os.path.getsize(temp_path), "bytes")
+
+        text = transcribe_audio(temp_path)
+
+        return {
+            "text": text,
+            "transcript": text,
+            "filename": audio.filename,
+        }
+
+    finally:
+        audio.file.close()
+        if temp_path and os.path.exists(temp_path):
+            os.remove(temp_path)
