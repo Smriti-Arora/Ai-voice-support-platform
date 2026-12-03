@@ -9,7 +9,8 @@ export default defineConfig({
     port: 5173,
     proxy: {
       "/auth": BACKEND_TARGET,
-      "/voice": BACKEND_TARGET,
+      "/voice": { target: BACKEND_TARGET, ws: true },
+      "/telephony": { target: BACKEND_TARGET, ws: true },
       "/knowledge": BACKEND_TARGET,
       "/appointments": BACKEND_TARGET,
       "/doctors": BACKEND_TARGET,

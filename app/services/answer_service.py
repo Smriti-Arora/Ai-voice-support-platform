@@ -227,3 +227,92 @@ support documentation according to your instructions.
         ],
         "mode": mode,
     }
+
+
+def stream_support_answer(
+    db: Session,
+    question: str,
+    limit: int = 3,
+    conversation_history: list[BaseMessage] | None = None,
+):
+    """Stream LLM tokens for a support question, yielding token and done events."""
+    if not question or not question.strip():
+        raise ValueError("Question cannot be empty")
+
+    require_llm_credentials()
+
+    question = question.strip()
+    conversation_history = conversation_history or []
+
+    try:
+        results = search_knowledge(db, question, limit=limit)
+    except Exception:
+        results = []
+
+    relevant_results = [
+        result
+        for result in results
+        if result.get("distance", 1.0) <= SIMILARITY_THRESHOLD
+    ]
+
+    context_parts = [
+        f"""
+Document {index}
+Title: {result.get('title', 'Unknown')}
+Source: {result.get('source', 'Unknown')}
+Content:
+{result.get('content', '')}
+"""
+        for index, result in enumerate(relevant_results, start=1)
+    ]
+    context = "\n".join(context_parts) or (
+        "No sufficiently relevant support documentation "
+        "was found for the current question."
+    )
+
+    llm = build_llm()
+    system_prompt = """
+You are an intelligent AI customer support assistant.
+Use conversation history for personal context and supplied support documentation for company policies.
+Never invent company policies, prices, refund rules, or product facts.
+Keep answers clear, helpful, and concise.
+"""
+    messages = [SystemMessage(content=system_prompt)]
+    messages.extend(conversation_history[-MAX_HISTORY_MESSAGES:])
+    messages.append(
+        HumanMessage(
+            content=f"Customer Question:\n{question}\n\nSupport Documentation:\n{context}"
+        )
+    )
+
+    sources = [
+        {
+            "title": result.get("title"),
+            "source": result.get("source"),
+            "chunk_index": result.get("chunk_index"),
+        }
+        for result in relevant_results
+    ]
+
+    full_parts: list[str] = []
+    mode = "rag" if relevant_results else "conversation"
+
+    try:
+        for chunk in llm.stream(messages):
+            token = content_to_text(chunk.content)
+            if token:
+                full_parts.append(token)
+                yield {"type": "token", "token": token}
+        answer = "".join(full_parts).strip()
+    except Exception as exc:
+        kind = classify_llm_error(exc)
+        answer, mode = _llm_fallback(kind, exc, relevant_results)
+        if not full_parts:
+            yield {"type": "token", "token": answer}
+
+    yield {
+        "type": "done",
+        "answer": answer,
+        "sources": sources,
+        "mode": mode,
+    }

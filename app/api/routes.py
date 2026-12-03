@@ -1,4 +1,8 @@
+import json
+from uuid import uuid4
+
 from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, ConfigDict, EmailStr, Field
 from sqlalchemy.orm import Session
 
@@ -12,16 +16,17 @@ from app.core.security import verify_password, create_access_token
 from app.api.deps import get_current_user
 from app.services.answer_service import (
     generate_support_answer,
+    stream_support_answer,
     LLMConfigurationError,
 )
-from app.agents.support_agent import run_support_agent
+from app.agents.support_agent import run_support_agent, classify_intent
 from app.services.document_ingestion import ingest_document
 import os
 import tempfile
 from pathlib import Path
 
 from fastapi import UploadFile, File
-from app.services.speech_to_text import transcribe_audio
+from app.services.speech_to_text import SpeechToTextError, transcribe_audio
 
 router = APIRouter()
 
@@ -365,6 +370,73 @@ def ask_knowledge(
         ) from exc
 
 
+@router.post("/knowledge/ask/stream")
+def ask_knowledge_stream(
+    request: KnowledgeAskRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    conversation_id = request.conversation_id or f"conv-{uuid4().hex[:12]}"
+
+    def event_stream():
+        try:
+            intent = classify_intent({"question": request.question}).get("intent", "knowledge")
+            if intent == "knowledge":
+                for event in stream_support_answer(
+                    db=db,
+                    question=request.question,
+                    limit=request.limit,
+                ):
+                    if event["type"] == "token":
+                        yield f"event: token\ndata: {json.dumps({'token': event['token']})}\n\n"
+                    elif event["type"] == "done":
+                        payload = {
+                            "answer": event["answer"],
+                            "sources": event["sources"],
+                            "mode": event["mode"],
+                            "conversation_id": conversation_id,
+                            "intent": "knowledge",
+                            "needs_confirmation": False,
+                            "ui_action": None,
+                        }
+                        yield f"event: done\ndata: {json.dumps(payload)}\n\n"
+            else:
+                result = run_support_agent(
+                    db=db,
+                    question=request.question,
+                    user_id=current_user.id,
+                    limit=request.limit,
+                    conversation_id=conversation_id,
+                )
+                yield f"event: token\ndata: {json.dumps({'token': result['answer']})}\n\n"
+                payload = {
+                    "answer": result["answer"],
+                    "sources": result["sources"],
+                    "mode": result["mode"],
+                    "conversation_id": result["conversation_id"],
+                    "intent": result.get("intent"),
+                    "needs_confirmation": bool(result.get("needs_confirmation", False)),
+                    "ui_action": result.get("ui_action"),
+                }
+                yield f"event: done\ndata: {json.dumps(payload)}\n\n"
+        except ValueError as exc:
+            yield f"event: error\ndata: {json.dumps({'detail': str(exc)})}\n\n"
+        except LLMConfigurationError:
+            yield f"event: error\ndata: {json.dumps({'detail': 'AI service is not configured. Please contact support.'})}\n\n"
+        except Exception as exc:
+            yield f"event: error\ndata: {json.dumps({'detail': str(exc)})}\n\n"
+
+    return StreamingResponse(
+        event_stream(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
+
+
 
 @router.post("/voice/transcribe")
 def voice_transcribe(
@@ -393,7 +465,13 @@ def voice_transcribe(
 
         print("DEBUG AUDIO SIZE:", os.path.getsize(temp_path), "bytes")
 
-        text = transcribe_audio(temp_path)
+        try:
+            text = transcribe_audio(temp_path)
+        except SpeechToTextError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail="Speech recognition service failed. Check DEEPGRAM_API_KEY and backend logs.",
+            ) from exc
 
         return {
             "text": text,

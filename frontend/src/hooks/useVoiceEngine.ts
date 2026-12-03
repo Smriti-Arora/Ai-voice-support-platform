@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { api } from "../api/client";
 
 export type VoiceLang = "auto" | "en-IN" | "hi-IN" | "en-US";
 
@@ -347,6 +348,213 @@ export function useVoiceEngine({
     stopRecording,
     speak,
     stopSpeaking,
+  };
+}
+
+export function useStreamingVoice(options: {
+  continuous?: boolean;
+  onInterimTranscript: (text: string) => void;
+  onFinalTranscript: (text: string) => void;
+  onError: (message: string) => void;
+}) {
+  const [isStreaming, setIsStreaming] = useState(false);
+  const [isAuraSpeaking, setIsAuraSpeaking] = useState(false);
+  const wsRef = useRef<WebSocket | null>(null);
+  const recorderRef = useRef<MediaRecorder | null>(null);
+  const streamRef = useRef<MediaStream | null>(null);
+  const finalBufferRef = useRef<string[]>([]);
+  const ttsQueueRef = useRef<string[]>([]);
+  const isPlayingQueueRef = useRef(false);
+  const currentAudioRef = useRef<HTMLAudioElement | null>(null);
+  const continuousRef = useRef(options.continuous ?? true);
+  continuousRef.current = options.continuous ?? true;
+  const startStreamingRef = useRef<() => Promise<void>>(async () => {});
+
+  const stopAuraPlayback = useCallback(() => {
+    ttsQueueRef.current = [];
+    isPlayingQueueRef.current = false;
+    if (currentAudioRef.current) {
+      currentAudioRef.current.pause();
+      currentAudioRef.current = null;
+    }
+    setIsAuraSpeaking(false);
+  }, []);
+
+  const playNextInQueue = useCallback(async () => {
+    if (isPlayingQueueRef.current) return;
+    const nextText = ttsQueueRef.current.shift();
+    if (!nextText) {
+      setIsAuraSpeaking(false);
+      if (continuousRef.current) {
+        window.setTimeout(() => {
+          void startStreamingRef.current();
+        }, 200);
+      }
+      return;
+    }
+
+    isPlayingQueueRef.current = true;
+    setIsAuraSpeaking(true);
+
+    try {
+      const blob = await api.synthesizeSpeech(stripMarkdownForSpeech(nextText));
+      const url = URL.createObjectURL(blob);
+      const audio = new Audio(url);
+      currentAudioRef.current = audio;
+
+      await new Promise<void>((resolve) => {
+        audio.onended = () => {
+          URL.revokeObjectURL(url);
+          resolve();
+        };
+        audio.onerror = () => {
+          URL.revokeObjectURL(url);
+          resolve();
+        };
+        audio.play().catch(() => resolve());
+      });
+    } catch {
+      // Fallback to browser TTS if Aura fails
+      if (typeof window !== "undefined" && "speechSynthesis" in window) {
+        await new Promise<void>((resolve) => {
+          const utterance = new SpeechSynthesisUtterance(stripMarkdownForSpeech(nextText));
+          utterance.onend = () => resolve();
+          utterance.onerror = () => resolve();
+          window.speechSynthesis.speak(utterance);
+        });
+      }
+    } finally {
+      currentAudioRef.current = null;
+      isPlayingQueueRef.current = false;
+      void playNextInQueue();
+    }
+  }, []);
+
+  const enqueueAuraSpeech = useCallback(
+    (text: string) => {
+      const clean = text.trim();
+      if (!clean) return;
+      ttsQueueRef.current.push(clean);
+      void playNextInQueue();
+    },
+    [playNextInQueue],
+  );
+
+  const stopStreaming = useCallback(() => {
+    if (recorderRef.current && recorderRef.current.state !== "inactive") {
+      recorderRef.current.stop();
+    }
+    recorderRef.current = null;
+    if (wsRef.current) {
+      if (wsRef.current.readyState === WebSocket.OPEN) {
+        wsRef.current.send("CloseStream");
+      }
+      wsRef.current.close();
+      wsRef.current = null;
+    }
+    if (streamRef.current) {
+      streamRef.current.getTracks().forEach((t) => t.stop());
+      streamRef.current = null;
+    }
+    setIsStreaming(false);
+  }, []);
+
+  const startStreaming = useCallback(async () => {
+    if (isStreaming) return;
+    stopAuraPlayback();
+    finalBufferRef.current = [];
+
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      streamRef.current = stream;
+
+      const ws = new WebSocket(api.getVoiceStreamUrl());
+      wsRef.current = ws;
+
+      ws.onopen = () => {
+        setIsStreaming(true);
+        const { mimeType } = pickRecorderMimeType();
+        const recorder = mimeType
+          ? new MediaRecorder(stream, { mimeType })
+          : new MediaRecorder(stream);
+        recorderRef.current = recorder;
+
+        recorder.ondataavailable = (event) => {
+          if (event.data.size > 0 && ws.readyState === WebSocket.OPEN) {
+            ws.send(event.data);
+          }
+        };
+        recorder.start(250);
+      };
+
+      ws.onmessage = (event) => {
+        try {
+          const msg = JSON.parse(event.data);
+          if (msg.type === "transcript") {
+            const text = (msg.transcript || "").trim();
+            if (msg.is_final && text) {
+              finalBufferRef.current.push(text);
+            }
+            const combined = [...finalBufferRef.current, msg.is_final ? "" : text]
+              .filter(Boolean)
+              .join(" ")
+              .trim();
+            if (combined) {
+              options.onInterimTranscript(combined);
+            }
+            if (msg.speech_final && combined) {
+              finalBufferRef.current = [];
+              stopStreaming();
+              options.onFinalTranscript(combined);
+            }
+          } else if (msg.type === "utterance_end") {
+            const combined = finalBufferRef.current.join(" ").trim();
+            if (combined) {
+              finalBufferRef.current = [];
+              stopStreaming();
+              options.onFinalTranscript(combined);
+            }
+          } else if (msg.type === "error") {
+            options.onError(msg.detail || "Streaming STT error.");
+            stopStreaming();
+          }
+        } catch {
+          // ignore malformed frames
+        }
+      };
+
+      ws.onerror = () => {
+        options.onError("Voice WebSocket connection failed.");
+        stopStreaming();
+      };
+
+      ws.onclose = () => {
+        setIsStreaming(false);
+      };
+    } catch (err) {
+      options.onError(
+        err instanceof Error ? err.message : "Microphone permission denied.",
+      );
+      stopStreaming();
+    }
+  }, [isStreaming, options, stopAuraPlayback, stopStreaming]);
+
+  useEffect(() => {
+    return () => {
+      stopStreaming();
+      stopAuraPlayback();
+    };
+  }, [stopAuraPlayback, stopStreaming]);
+
+  startStreamingRef.current = startStreaming;
+
+  return {
+    isStreaming,
+    isAuraSpeaking,
+    startStreaming,
+    stopStreaming,
+    enqueueAuraSpeech,
+    stopAuraPlayback,
   };
 }
 

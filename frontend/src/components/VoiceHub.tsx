@@ -1,5 +1,8 @@
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import {
+  AlertCircle,
+  ArrowDown,
+  Copy,
   Bot,
   CalendarClock,
   Check,
@@ -7,12 +10,12 @@ import {
   LifeBuoy,
   Mic,
   Send,
-  Sparkles,
+  Stethoscope,
   Volume2,
   X,
 } from "lucide-react";
 import type { ChatMessage, VoicePhase } from "../types/api";
-import { VoiceOrb } from "./VoiceOrb";
+import { VoiceDock } from "./VoiceDock";
 
 interface VoiceHubProps {
   phase: VoicePhase;
@@ -29,13 +32,37 @@ interface VoiceHubProps {
   onDismissError: () => void;
 }
 
-const QUICK_COMMANDS = [
-  "Show available doctors",
-  "Book an appointment tomorrow at 10 AM",
-  "Show my upcoming appointments",
-  "Raise a support ticket for billing issue",
-  "Show my open tickets",
-  "What is your clinic refund policy?",
+const QUICK_COMMANDS: { label: string; hint: string; icon: typeof Mic }[] = [
+  {
+    label: "Show available doctors",
+    hint: "Browse the clinic directory",
+    icon: Stethoscope,
+  },
+  {
+    label: "Book an appointment tomorrow at 10 AM",
+    hint: "Schedule a visit",
+    icon: CalendarClock,
+  },
+  {
+    label: "Show my upcoming appointments",
+    hint: "Review your bookings",
+    icon: CalendarClock,
+  },
+  {
+    label: "Raise a support ticket for billing issue",
+    hint: "Open a new request",
+    icon: LifeBuoy,
+  },
+  {
+    label: "Show my open tickets",
+    hint: "Track ticket status",
+    icon: LifeBuoy,
+  },
+  {
+    label: "What is your clinic refund policy?",
+    hint: "Search the knowledge base",
+    icon: FileText,
+  },
 ];
 
 const INTENT_META: Record<
@@ -43,20 +70,28 @@ const INTENT_META: Record<
   { label: string; className: string; icon: typeof CalendarClock }
 > = {
   appointment: {
-    label: "Appointment Agent",
+    label: "Appointments",
     className: "intent-appointment",
     icon: CalendarClock,
   },
   ticket: {
-    label: "Ticket Agent",
+    label: "Support tickets",
     className: "intent-ticket",
     icon: LifeBuoy,
   },
   knowledge: {
-    label: "Knowledge RAG",
+    label: "Knowledge base",
     className: "intent-knowledge",
     icon: FileText,
   },
+};
+
+const STATUS_LABEL: Record<VoicePhase, string> = {
+  idle: "Ready",
+  listening: "Listening",
+  transcribing: "Transcribing",
+  thinking: "Thinking",
+  speaking: "Speaking",
 };
 
 export function VoiceHub({
@@ -65,7 +100,6 @@ export function VoiceHub({
   recordingSeconds,
   handsFree,
   messages,
-  lastTranscript,
   errorBanner,
   onToggleRecord,
   onStopSpeaking,
@@ -75,6 +109,8 @@ export function VoiceHub({
 }: VoiceHubProps) {
   const [draft, setDraft] = useState("");
   const scrollRef = useRef<HTMLDivElement | null>(null);
+  const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [showJump, setShowJump] = useState(false);
 
   const isBusy = phase === "transcribing" || phase === "thinking";
   const lastMessage = messages[messages.length - 1];
@@ -87,6 +123,29 @@ export function VoiceHub({
     }
   }, [messages, phase]);
 
+  const handleScroll = () => {
+    const el = scrollRef.current;
+    if (!el) return;
+    const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+    setShowJump(distanceFromBottom > 140);
+  };
+
+  const jumpToLatest = () => {
+    scrollRef.current?.scrollTo({ top: scrollRef.current.scrollHeight, behavior: "smooth" });
+  };
+
+  const copyMessage = async (id: string, text: string) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedId(id);
+      window.setTimeout(() => {
+        setCopiedId((current) => (current === id ? null : current));
+      }, 1600);
+    } catch {
+      // Clipboard can be blocked by the browser; the text stays selectable.
+    }
+  };
+
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
     const text = draft.trim();
@@ -96,212 +155,209 @@ export function VoiceHub({
   };
 
   return (
-    <section className="voice-hub">
-      <div className="voice-stage-card">
-        {/* Pipeline stepper */}
-        <div className="pipeline-stepper">
-          <span className={`step ${phase === "listening" ? "active" : ""}`}>
-            1. Mic Capture
-          </span>
-          <span className="step-sep">→</span>
-          <span className={`step ${phase === "transcribing" ? "active" : ""}`}>
-            2. Whisper STT
-          </span>
-          <span className="step-sep">→</span>
-          <span className={`step ${phase === "thinking" ? "active" : ""}`}>
-            3. LangGraph Agent
-          </span>
-          <span className="step-sep">→</span>
-          <span className={`step ${phase === "speaking" ? "active" : ""}`}>
-            4. Voice Reply
-          </span>
+    <section className="voice-hub card">
+      <header className="panel-header">
+        <div>
+          <h2>Conversation</h2>
+          <p>Speak or type. Replies are grounded in your clinic data.</p>
         </div>
+        <span className={`status-badge status-${phase}`}>
+          <span className="dot" />
+          {STATUS_LABEL[phase]}
+        </span>
+      </header>
 
-        <VoiceOrb
-          phase={phase}
-          audioLevel={audioLevel}
-          recordingSeconds={recordingSeconds}
-          handsFree={handsFree}
-          onToggleRecord={onToggleRecord}
-          onStopSpeaking={onStopSpeaking}
-        />
-
-        {lastTranscript && (
-          <div className="last-transcript-pill">
-            <Mic size={13} />
-            <span>Heard: &ldquo;{lastTranscript}&rdquo;</span>
-          </div>
-        )}
-
-        {errorBanner && (
-          <div className="error-banner inline">
-            <span>{errorBanner}</span>
-            <button type="button" onClick={onDismissError} aria-label="Dismiss error">
-              <X size={14} />
-            </button>
-          </div>
-        )}
-      </div>
-
-      {/* Conversation Timeline */}
-      <div className="conversation-card">
-        <div className="conversation-header">
-          <div className="conv-title">
-            <Sparkles size={16} />
-            <span>Voice Agent Conversation</span>
-          </div>
-          <span className="conv-subtitle">
-            Speak naturally in English, Hindi, or Hinglish
-          </span>
+      {errorBanner && (
+        <div className="error-banner inline" role="alert">
+          <AlertCircle size={16} />
+          <span>{errorBanner}</span>
+          <button type="button" onClick={onDismissError} aria-label="Dismiss error">
+            <X size={14} />
+          </button>
         </div>
+      )}
 
-        <div className="messages-scroll" ref={scrollRef}>
-          {messages.length === 0 ? (
-            <div className="empty-conversation">
-              <Bot size={28} />
-              <h3>Ready for your voice command</h3>
-              <p>
-                Ask about clinic policies, check doctor availability, book or
-                reschedule appointments, or raise &amp; manage support tickets —
-                all hands-free.
-              </p>
-              <div className="quick-chips">
-                {QUICK_COMMANDS.map((cmd) => (
-                  <button
-                    key={cmd}
-                    type="button"
-                    className="chip-btn"
-                    disabled={isBusy}
-                    onClick={() => onSendMessage(cmd, false)}
-                  >
-                    {cmd}
-                  </button>
-                ))}
-              </div>
+      <div className="messages-scroll" ref={scrollRef} onScroll={handleScroll}>
+        {messages.length === 0 ? (
+          <div className="empty-conversation">
+            <div className="empty-icon">
+              <Bot size={24} />
             </div>
-          ) : (
-            messages.map((msg) => {
-              const intentInfo = msg.intent ? INTENT_META[msg.intent] : null;
-              const IntentIcon = intentInfo?.icon ?? Bot;
+            <h3>How can I help today?</h3>
+            <p>
+              Ask about clinic policies, check doctor availability, manage
+              appointments or raise a support ticket.
+            </p>
+            <div className="suggestion-grid">
+              {QUICK_COMMANDS.map((cmd) => {
+                const Icon = cmd.icon;
+                return (
+                  <button
+                    key={cmd.label}
+                    type="button"
+                    className="suggestion-card"
+                    disabled={isBusy}
+                    onClick={() => onSendMessage(cmd.label, false)}
+                  >
+                    <span className="suggestion-icon">
+                      <Icon size={16} />
+                    </span>
+                    <span className="suggestion-text">
+                      <strong>{cmd.label}</strong>
+                      <small>{cmd.hint}</small>
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        ) : (
+          messages.map((msg) => {
+            const intentInfo = msg.intent ? INTENT_META[msg.intent] : null;
+            const IntentIcon = intentInfo?.icon ?? Bot;
 
-              return (
-                <div key={msg.id} className={`msg-row ${msg.role}`}>
-                  <div className={`msg-bubble ${msg.role}`}>
-                    <div className="msg-meta">
-                      <span className="msg-author">
-                        {msg.role === "user" ? (
-                          <>
-                            {msg.viaVoice && <Mic size={12} />}
-                            You
-                          </>
-                        ) : (
-                          <>
-                            <Bot size={13} />
-                            AuraVoice Agent
-                          </>
-                        )}
-                      </span>
+            return (
+              <div key={msg.id} className={`msg-row ${msg.role}`}>
+                {msg.role === "assistant" && (
+                  <div className="avatar" aria-hidden="true">
+                    <Bot size={16} />
+                  </div>
+                )}
 
-                      {msg.role === "assistant" && intentInfo && (
-                        <span className={`intent-pill ${intentInfo.className}`}>
-                          <IntentIcon size={11} />
-                          {intentInfo.label}
-                        </span>
+                <div className="msg-content">
+                  <div className="msg-meta">
+                    <span className="msg-author">
+                      {msg.role === "user" ? (
+                        <>
+                          {msg.viaVoice && <Mic size={11} />}
+                          You
+                        </>
+                      ) : (
+                        "AuraVoice Assistant"
                       )}
-
-                      <span className="msg-time">{msg.timestamp}</span>
-                    </div>
-
-                    <p className="msg-text">{msg.text}</p>
-
-                    {msg.sources && msg.sources.length > 0 && (
-                      <div className="sources-row">
-                        {msg.sources.map((src, i) => (
-                          <span key={`${src.title}-${i}`} className="source-chip">
-                            <FileText size={11} />
-                            {src.title} #{src.chunk_index + 1}
-                          </span>
-                        ))}
-                      </div>
-                    )}
-
-                    {msg.role === "assistant" && (
-                      <div className="msg-actions">
-                        <button
-                          type="button"
-                          className="replay-btn"
-                          onClick={() => onReplayMessage(msg.text)}
-                          title="Read aloud"
-                        >
-                          <Volume2 size={13} /> Speak
-                        </button>
-                      </div>
+                    </span>
+                    <span className="msg-time">{msg.timestamp}</span>
+                    {msg.role === "assistant" && intentInfo && (
+                      <span className={`intent-pill ${intentInfo.className}`}>
+                        <IntentIcon size={11} />
+                        {intentInfo.label}
+                      </span>
                     )}
                   </div>
-                </div>
-              );
-            })
-          )}
 
-          {phase === "thinking" && (
-            <div className="msg-row assistant">
-              <div className="msg-bubble assistant typing">
+                  <div className={`msg-bubble ${msg.role}`}>
+                    <p className="msg-text">{msg.text}</p>
+                  </div>
+
+                  {msg.sources && msg.sources.length > 0 && (
+                    <div className="sources-row">
+                      {msg.sources.map((src, i) => (
+                        <span key={`${src.title}-${i}`} className="source-chip">
+                          <FileText size={11} />
+                          {src.title} #{src.chunk_index + 1}
+                        </span>
+                      ))}
+                    </div>
+                  )}
+
+                  {msg.role === "assistant" && (
+                    <div className="msg-actions">
+                      <button
+                        type="button"
+                        className="replay-btn"
+                        onClick={() => onReplayMessage(msg.text)}
+                        title="Read aloud"
+                      >
+                        <Volume2 size={13} /> Listen
+                      </button>
+                      <button
+                        type="button"
+                        className={`replay-btn ${copiedId === msg.id ? "copied" : ""}`}
+                        onClick={() => void copyMessage(msg.id, msg.text)}
+                        title="Copy reply"
+                      >
+                        {copiedId === msg.id ? <Check size={13} /> : <Copy size={13} />}
+                        {copiedId === msg.id ? "Copied" : "Copy"}
+                      </button>
+                    </div>
+                  )}
+                </div>
+              </div>
+            );
+          })
+        )}
+
+        {phase === "thinking" && (
+          <div className="msg-row assistant">
+            <div className="avatar" aria-hidden="true">
+              <Bot size={16} />
+            </div>
+            <div className="msg-content">
+              <div className="msg-bubble assistant typing" aria-label="Assistant is typing">
                 <span className="typing-dot" />
                 <span className="typing-dot" />
                 <span className="typing-dot" />
               </div>
             </div>
-          )}
-        </div>
-
-        {showConfirmationBar && (
-          <div className="confirm-bar">
-            <span>Agent is awaiting your confirmation (say &ldquo;Yes&rdquo; or tap):</span>
-            <div className="confirm-actions">
-              <button
-                type="button"
-                className="confirm-yes"
-                onClick={() => onSendMessage("Yes, please confirm and proceed.", false)}
-              >
-                <Check size={14} /> Yes, Confirm
-              </button>
-              <button
-                type="button"
-                className="confirm-no"
-                onClick={() => onSendMessage("No, cancel that.", false)}
-              >
-                <X size={14} /> Cancel
-              </button>
-            </div>
           </div>
         )}
-
-        <form className="chat-input-bar" onSubmit={handleSubmit}>
-          <input
-            type="text"
-            placeholder="Or type a message to the agent (e.g. 'Book Dr. Sharma tomorrow at 10 AM')..."
-            value={draft}
-            disabled={isBusy}
-            onChange={(e) => setDraft(e.target.value)}
-          />
-          <button
-            type="button"
-            className={`icon-btn mic-fallback ${phase === "listening" ? "recording" : ""}`}
-            onClick={onToggleRecord}
-            disabled={isBusy}
-            title="Speak command"
-          >
-            <Mic size={17} />
-          </button>
-          <button
-            type="submit"
-            className="primary-btn send-btn"
-            disabled={!draft.trim() || isBusy}
-          >
-            <Send size={15} />
-          </button>
-        </form>
       </div>
+
+      {showJump && (
+        <button type="button" className="jump-btn" onClick={jumpToLatest}>
+          <ArrowDown size={14} /> Latest
+        </button>
+      )}
+
+      {showConfirmationBar && (
+        <div className="confirm-bar">
+          <span>The assistant needs your confirmation to continue.</span>
+          <div className="confirm-actions">
+            <button
+              type="button"
+              className="confirm-no"
+              onClick={() => onSendMessage("No, cancel that.", false)}
+            >
+              <X size={14} /> Cancel
+            </button>
+            <button
+              type="button"
+              className="confirm-yes"
+              onClick={() => onSendMessage("Yes, please confirm and proceed.", false)}
+            >
+              <Check size={14} /> Confirm
+            </button>
+          </div>
+        </div>
+      )}
+
+      <VoiceDock
+        phase={phase}
+        audioLevel={audioLevel}
+        recordingSeconds={recordingSeconds}
+        handsFree={handsFree}
+        onToggleRecord={onToggleRecord}
+        onStopSpeaking={onStopSpeaking}
+      />
+
+      <form className="composer" onSubmit={handleSubmit}>
+        <input
+          type="text"
+          placeholder="Type a message, e.g. Book Dr. Sharma tomorrow at 10 AM"
+          aria-label="Message"
+          value={draft}
+          disabled={isBusy}
+          onChange={(e) => setDraft(e.target.value)}
+        />
+        <button
+          type="submit"
+          className="primary-btn send-btn"
+          disabled={!draft.trim() || isBusy}
+        >
+          <Send size={15} />
+          <span>Send</span>
+        </button>
+      </form>
     </section>
   );
 }

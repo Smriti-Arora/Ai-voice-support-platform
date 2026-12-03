@@ -32,6 +32,27 @@ class Settings(BaseSettings):
     OPENAI_API_KEY: str = ""
     OPENAI_MODEL: str = "gpt-4o-mini"
 
+    # Deepgram speech-to-text & text-to-speech configuration
+    DEEPGRAM_API_KEY: str = ""
+    DEEPGRAM_MODEL: str = "nova-3"
+    # "multi" = multilingual code-switching (English/Hindi/Hinglish).
+    # Set to empty to auto-detect a single language instead.
+    DEEPGRAM_LANGUAGE: str = "multi"
+    DEEPGRAM_TTS_MODEL: str = "aura-asteria-en"
+    DEEPGRAM_ENDPOINTING_MS: int = 300
+
+    # Telephony (Twilio / Exotel) configuration
+    TELEPHONY_PROVIDER: str = "twilio"
+    CLINIC_PHONE_NUMBER: str = ""
+    PUBLIC_BASE_URL: str = ""
+    TWILIO_ACCOUNT_SID: str = ""
+    TWILIO_AUTH_TOKEN: str = ""
+    TWILIO_PHONE_NUMBER: str = ""
+    TWILIO_VALIDATE_SIGNATURE: bool = False
+    EXOTEL_SID: str = ""
+    EXOTEL_API_KEY: str = ""
+    EXOTEL_API_TOKEN: str = ""
+
     model_config = SettingsConfigDict(
         env_file=ENV_FILE,
         extra="ignore",

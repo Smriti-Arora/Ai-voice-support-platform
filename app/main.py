@@ -12,6 +12,7 @@ from app.core.config import settings
 from app.api.voice import router as voice_router
 from app.api.appointments import router as appointments_router
 from app.api.doctors import router as doctors_router
+from app.api.telephony import router as telephony_router
 from app.db.checkpointer import connection_pool, checkpointer
 
 
@@ -75,3 +76,4 @@ app.include_router(router)
 app.include_router(voice_router)
 app.include_router(appointments_router)
 app.include_router(doctors_router)
+app.include_router(telephony_router)

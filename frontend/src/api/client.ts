@@ -155,6 +155,36 @@ export const api = {
     });
   },
 
+  getVoiceStreamUrl(endpointingMs?: number): string {
+    const token = getStoredToken() ?? "";
+    const base = API_BASE || window.location.origin;
+    const wsBase = base.replace(/^http:/, "ws:").replace(/^https:/, "wss:");
+    const params = new URLSearchParams({ token });
+    if (endpointingMs) {
+      params.set("endpointing", String(endpointingMs));
+    }
+    return `${wsBase}/voice/stream?${params.toString()}`;
+  },
+
+  async synthesizeSpeech(text: string, model?: string): Promise<Blob> {
+    const token = getStoredToken();
+    const headers: Record<string, string> = {
+      "Content-Type": "application/json",
+    };
+    if (token) {
+      headers["Authorization"] = `Bearer ${token}`;
+    }
+    const response = await fetch(`${API_BASE}/voice/tts`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ text, model: model ?? null }),
+    });
+    if (!response.ok) {
+      throw new ApiError(response.status, "Text-to-speech request failed.");
+    }
+    return response.blob();
+  },
+
   askAgent(payload: {
     question: string;
     limit?: number;
@@ -168,6 +198,76 @@ export const api = {
         conversation_id: payload.conversation_id ?? null,
       }),
     });
+  },
+
+  async askAgentStream(
+    payload: {
+      question: string;
+      limit?: number;
+      conversation_id?: string | null;
+    },
+    callbacks: {
+      onToken: (token: string) => void;
+      onDone: (res: KnowledgeAskResponse) => void;
+      onError?: (detail: string) => void;
+    },
+  ): Promise<void> {
+    const token = getStoredToken();
+    const headers: Record<string, string> = {
+      "Content-Type": "application/json",
+      Accept: "text/event-stream",
+    };
+    if (token) {
+      headers["Authorization"] = `Bearer ${token}`;
+    }
+
+    const response = await fetch(`${API_BASE}/knowledge/ask/stream`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        question: payload.question,
+        limit: payload.limit ?? 3,
+        conversation_id: payload.conversation_id ?? null,
+      }),
+    });
+
+    if (!response.ok || !response.body) {
+      throw new ApiError(response.status, "Streaming request failed.");
+    }
+
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = "";
+
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+
+      const parts = buffer.split("\n\n");
+      buffer = parts.pop() ?? "";
+
+      for (const part of parts) {
+        let eventName = "message";
+        let dataLine = "";
+        for (const line of part.split("\n")) {
+          if (line.startsWith("event:")) {
+            eventName = line.slice(6).trim();
+          } else if (line.startsWith("data:")) {
+            dataLine += line.slice(5).trim();
+          }
+        }
+        if (!dataLine) continue;
+        const parsed = JSON.parse(dataLine);
+        if (eventName === "token" && parsed.token) {
+          callbacks.onToken(parsed.token);
+        } else if (eventName === "done") {
+          callbacks.onDone(parsed as KnowledgeAskResponse);
+        } else if (eventName === "error") {
+          callbacks.onError?.(parsed.detail || "Streaming error");
+        }
+      }
+    }
   },
 
   ingestKnowledge(payload: {
@@ -256,6 +356,58 @@ export const api = {
   deleteTicket(ticketId: number): Promise<{ message: string; ticket_id: number }> {
     return request(`/tickets/${ticketId}`, {
       method: "DELETE",
+    });
+  },
+
+  getTelephonyStatus(): Promise<import("../types/api").TelephonyStatus> {
+    return request("/telephony/status", { method: "GET" });
+  },
+
+  listCallLogs(): Promise<{ calls: import("../types/api").PhoneCallLog[] }> {
+    return request("/telephony/calls", { method: "GET" });
+  },
+
+  simulateCall(payload: {
+    caller_number: string;
+    utterance: string;
+    conversation_id?: string | null;
+  }): Promise<import("../types/api").SimulateCallResponse> {
+    return request("/telephony/simulate", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+  },
+
+  configureTwilioWebhook(payload: {
+    phone_sid: string;
+    public_base_url: string;
+  }): Promise<{ status: string; phone_number: string; voice_url: string }> {
+    return request("/telephony/twilio/configure-webhook", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+  },
+
+  placeTwilioCall(payload: {
+    to_number: string;
+    from_number?: string | null;
+    public_base_url?: string | null;
+  }): Promise<{
+    call_sid: string;
+    from_number: string;
+    to_number: string;
+    status: string;
+  }> {
+    return request("/telephony/twilio/call", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+  },
+
+  hangupTwilioCall(call_sid: string): Promise<{ call_sid: string; status: string }> {
+    return request("/telephony/twilio/hangup", {
+      method: "POST",
+      body: JSON.stringify({ call_sid }),
     });
   },
 };

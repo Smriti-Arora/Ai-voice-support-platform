@@ -104,3 +104,53 @@ export type VoicePhase =
   | "speaking";
 
 export type WorkspaceTab = "appointments" | "tickets" | "doctors" | "knowledge";
+
+export type AppPage = "voice" | "calls" | "appointments" | "tickets" | "doctors" | "knowledge";
+
+export interface TwilioNumberInfo {
+  sid: string;
+  phone_number: string;
+  friendly_name: string;
+  voice_url: string;
+}
+
+export interface TelephonyStatus {
+  provider: string;
+  clinic_phone_number: string;
+  deepgram_ready: boolean;
+  twilio_configured: boolean;
+  twilio_numbers?: TwilioNumberInfo[];
+  twilio_error?: string | null;
+  exotel_configured: boolean;
+  webhooks: {
+    twilio_voice_url: string;
+    twilio_stream_url: string;
+    exotel_voice_url: string;
+    exotel_stream_url: string;
+  };
+}
+
+export interface CallTurn {
+  caller: string;
+  agent: string;
+  intent?: string | null;
+  timestamp: string;
+}
+
+export interface PhoneCallLog {
+  call_sid: string;
+  provider: string;
+  caller_number: string;
+  status: string;
+  started_at: string;
+  updated_at: string;
+  turns: CallTurn[];
+}
+
+export interface SimulateCallResponse {
+  call_sid: string;
+  caller_number: string;
+  reply: string;
+  intent?: string | null;
+  mode: string;
+}

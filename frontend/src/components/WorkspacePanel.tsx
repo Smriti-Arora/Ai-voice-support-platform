@@ -1,13 +1,13 @@
-import { useState, type FormEvent } from "react";
+import { useMemo, useState, type FormEvent } from "react";
 import {
   BookOpen,
   CalendarClock,
-  CheckCircle2,
   Clock,
   LifeBuoy,
   Mic,
   Plus,
   RefreshCw,
+  Search,
   Stethoscope,
   Trash2,
   XCircle,
@@ -24,6 +24,20 @@ import type {
   User,
   WorkspaceTab,
 } from "../types/api";
+import { ConfirmDialog } from "./ConfirmDialog";
+import type { ToastKind } from "./Toaster";
+
+type Notify = (kind: ToastKind, message: string) => void;
+type ApptFilter = "upcoming" | "cancelled" | "all";
+type TicketFilter = "all" | "open" | "in_progress" | "closed";
+
+interface PendingAction {
+  title: string;
+  description: string;
+  confirmLabel: string;
+  tone: "danger" | "default";
+  run: () => Promise<void>;
+}
 
 interface WorkspacePanelProps {
   activeTab: WorkspaceTab;
@@ -35,7 +49,28 @@ interface WorkspacePanelProps {
   isRefreshing: boolean;
   onRefreshAll: () => Promise<void>;
   onSendVoicePrompt: (prompt: string) => Promise<void>;
+  notify: Notify;
 }
+
+const TABS: { id: WorkspaceTab; label: string; icon: typeof CalendarClock }[] = [
+  { id: "appointments", label: "Appointments", icon: CalendarClock },
+  { id: "tickets", label: "Tickets", icon: LifeBuoy },
+  { id: "doctors", label: "Doctors", icon: Stethoscope },
+  { id: "knowledge", label: "Knowledge", icon: BookOpen },
+];
+
+const APPT_FILTERS: { id: ApptFilter; label: string }[] = [
+  { id: "upcoming", label: "Upcoming" },
+  { id: "cancelled", label: "Cancelled" },
+  { id: "all", label: "All" },
+];
+
+const TICKET_FILTERS: { id: TicketFilter; label: string }[] = [
+  { id: "all", label: "All" },
+  { id: "open", label: "Open" },
+  { id: "in_progress", label: "In progress" },
+  { id: "closed", label: "Closed" },
+];
 
 function todayIST(): string {
   const now = new Date();
@@ -59,6 +94,41 @@ function formatISTDateTime(iso: string): string {
   });
 }
 
+function EmptyState({
+  icon: Icon,
+  title,
+  body,
+  action,
+}: {
+  icon: typeof CalendarClock;
+  title: string;
+  body: string;
+  action?: { label: string; onClick: () => void };
+}) {
+  return (
+    <div className="empty-state">
+      <Icon size={22} />
+      <h4>{title}</h4>
+      <p>{body}</p>
+      {action && (
+        <button type="button" className="ghost-btn sm" onClick={action.onClick}>
+          {action.label}
+        </button>
+      )}
+    </div>
+  );
+}
+
+function SkeletonList() {
+  return (
+    <div className="card-list" aria-busy="true" aria-label="Loading">
+      {[0, 1, 2].map((i) => (
+        <div key={i} className="skeleton" />
+      ))}
+    </div>
+  );
+}
+
 export function WorkspacePanel({
   activeTab,
   onTabChange,
@@ -69,106 +139,110 @@ export function WorkspacePanel({
   isRefreshing,
   onRefreshAll,
   onSendVoicePrompt,
+  notify,
 }: WorkspacePanelProps) {
   const [selectedDoctorId, setSelectedDoctorId] = useState<number | null>(null);
   const [selectedDate, setSelectedDate] = useState<string>(todayIST);
   const [availability, setAvailability] = useState<DoctorAvailability | null>(null);
   const [loadingSlots, setLoadingSlots] = useState(false);
+  const [doctorQuery, setDoctorQuery] = useState("");
+  const [apptFilter, setApptFilter] = useState<ApptFilter>("upcoming");
+  const [ticketFilter, setTicketFilter] = useState<TicketFilter>("all");
 
-  // Add Doctor state
   const [showAddDoctor, setShowAddDoctor] = useState(false);
   const [docName, setDocName] = useState("");
   const [docSpecialty, setDocSpecialty] = useState("");
   const [docEmail, setDocEmail] = useState("");
 
-  // Quick Ticket state
   const [showCreateTicket, setShowCreateTicket] = useState(false);
   const [ticketSubject, setTicketSubject] = useState("");
   const [ticketDesc, setTicketDesc] = useState("");
   const [ticketPriority, setTicketPriority] = useState<TicketPriority>("medium");
 
-  // Knowledge Ingest state
   const [kbTitle, setKbTitle] = useState("");
   const [kbSource, setKbSource] = useState("");
   const [kbText, setKbText] = useState("");
 
-  const [panelFeedback, setPanelFeedback] = useState<string | null>(null);
-  const [panelError, setPanelError] = useState<string | null>(null);
   const [busyAction, setBusyAction] = useState(false);
+  const [pending, setPending] = useState<PendingAction | null>(null);
 
   const dictationSupported = canUseBrowserDictation();
-  const doctorMap = new Map(doctors.map((d) => [d.id, d]));
+  const doctorMap = useMemo(() => new Map(doctors.map((d) => [d.id, d])), [doctors]);
 
-  const clearAlerts = () => {
-    setPanelFeedback(null);
-    setPanelError(null);
+  const activeAppointmentCount = appointments.filter((a) => a.status !== "cancelled").length;
+  const openTicketCount = tickets.filter((t) => t.status !== "closed").length;
+
+  const visibleAppointments = appointments.filter((a) => {
+    if (apptFilter === "all") return true;
+    if (apptFilter === "cancelled") return a.status === "cancelled";
+    return a.status !== "cancelled";
+  });
+  const visibleTickets =
+    ticketFilter === "all" ? tickets : tickets.filter((t) => t.status === ticketFilter);
+  const visibleDoctors = doctors.filter((d) => {
+    const q = doctorQuery.trim().toLowerCase();
+    if (!q) return true;
+    return d.name.toLowerCase().includes(q) || d.specialty.toLowerCase().includes(q);
+  });
+
+  const countFor = (tab: WorkspaceTab): number | undefined => {
+    if (tab === "appointments") return activeAppointmentCount;
+    if (tab === "tickets") return openTicketCount;
+    if (tab === "doctors") return doctors.length;
+    return undefined;
+  };
+
+  const runBusy = async (task: () => Promise<void>, fallback: string) => {
+    setBusyAction(true);
+    try {
+      await task();
+    } catch (err) {
+      notify("error", err instanceof ApiError ? err.detail : fallback);
+    } finally {
+      setBusyAction(false);
+    }
   };
 
   const handleLoadSlots = async (doctorId: number, dateStr: string) => {
-    clearAlerts();
     setSelectedDoctorId(doctorId);
     setLoadingSlots(true);
     try {
-      const data = await api.getDoctorAvailability(doctorId, dateStr);
-      setAvailability(data);
+      setAvailability(await api.getDoctorAvailability(doctorId, dateStr));
     } catch (err) {
-      setPanelError(err instanceof ApiError ? err.detail : "Failed to load slots.");
       setAvailability(null);
+      notify("error", err instanceof ApiError ? err.detail : "Failed to load slots.");
     } finally {
       setLoadingSlots(false);
     }
   };
 
-  const handleCancelAppointment = async (appointmentId: number) => {
-    clearAlerts();
-    setBusyAction(true);
-    try {
+  const cancelAppointment = (appointmentId: number) =>
+    runBusy(async () => {
       await api.cancelAppointment(appointmentId);
-      setPanelFeedback(`Appointment #${appointmentId} cancelled.`);
+      notify("success", `Appointment #${appointmentId} cancelled.`);
       await onRefreshAll();
-    } catch (err) {
-      setPanelError(err instanceof ApiError ? err.detail : "Cancel failed.");
-    } finally {
-      setBusyAction(false);
-    }
-  };
+    }, "Cancel failed.");
 
-  const handleUpdateTicket = async (
+  const updateTicket = (
     ticketId: number,
     updates: { status?: TicketStatus; priority?: TicketPriority },
-  ) => {
-    clearAlerts();
-    setBusyAction(true);
-    try {
+  ) =>
+    runBusy(async () => {
       await api.updateTicket(ticketId, updates);
-      setPanelFeedback(`Ticket #${ticketId} updated.`);
+      notify("success", `Ticket #${ticketId} updated.`);
       await onRefreshAll();
-    } catch (err) {
-      setPanelError(err instanceof ApiError ? err.detail : "Ticket update failed.");
-    } finally {
-      setBusyAction(false);
-    }
-  };
+    }, "Ticket update failed.");
 
-  const handleDeleteTicket = async (ticketId: number) => {
-    clearAlerts();
-    setBusyAction(true);
-    try {
+  const deleteTicket = (ticketId: number) =>
+    runBusy(async () => {
       await api.deleteTicket(ticketId);
-      setPanelFeedback(`Ticket #${ticketId} deleted.`);
+      notify("success", `Ticket #${ticketId} deleted.`);
       await onRefreshAll();
-    } catch (err) {
-      setPanelError(err instanceof ApiError ? err.detail : "Ticket deletion failed.");
-    } finally {
-      setBusyAction(false);
-    }
-  };
+    }, "Ticket deletion failed.");
 
-  const handleCreateTicketSubmit = async (e: FormEvent) => {
+  const handleCreateTicketSubmit = (e: FormEvent) => {
     e.preventDefault();
-    clearAlerts();
-    setBusyAction(true);
-    try {
+    void runBusy(async () => {
       await api.createTicket({
         customer_name: user.full_name,
         customer_email: user.email,
@@ -180,20 +254,14 @@ export function WorkspacePanel({
       setTicketDesc("");
       setTicketPriority("medium");
       setShowCreateTicket(false);
-      setPanelFeedback("Support ticket created.");
+      notify("success", "Support ticket created.");
       await onRefreshAll();
-    } catch (err) {
-      setPanelError(err instanceof ApiError ? err.detail : "Could not create ticket.");
-    } finally {
-      setBusyAction(false);
-    }
+    }, "Could not create ticket.");
   };
 
-  const handleAddDoctorSubmit = async (e: FormEvent) => {
+  const handleAddDoctorSubmit = (e: FormEvent) => {
     e.preventDefault();
-    clearAlerts();
-    setBusyAction(true);
-    try {
+    void runBusy(async () => {
       await api.createDoctor({
         name: docName.trim(),
         specialty: docSpecialty.trim(),
@@ -203,162 +271,144 @@ export function WorkspacePanel({
       setDocSpecialty("");
       setDocEmail("");
       setShowAddDoctor(false);
-      setPanelFeedback("Doctor added to clinic directory.");
+      notify("success", "Doctor added to the clinic directory.");
       await onRefreshAll();
-    } catch (err) {
-      setPanelError(err instanceof ApiError ? err.detail : "Could not add doctor.");
-    } finally {
-      setBusyAction(false);
-    }
+    }, "Could not add doctor.");
   };
 
-  const handleIngestSubmit = async (e: FormEvent) => {
+  const handleIngestSubmit = (e: FormEvent) => {
     e.preventDefault();
-    clearAlerts();
-    setBusyAction(true);
-    try {
+    void runBusy(async () => {
       const res = await api.ingestKnowledge({
         title: kbTitle.trim(),
         source: kbSource.trim() || null,
         text: kbText.trim(),
       });
-      setPanelFeedback(
-        `Ingested "${res.title}" (${res.chunks_created} vector chunks). You can now ask the Voice Agent about it!`,
+      notify(
+        "success",
+        `"${res.title}" added (${res.chunks_created} chunks). The assistant can answer from it now.`,
       );
       setKbTitle("");
       setKbSource("");
       setKbText("");
-    } catch (err) {
-      setPanelError(err instanceof ApiError ? err.detail : "Knowledge ingestion failed.");
-    } finally {
-      setBusyAction(false);
-    }
+    }, "Knowledge ingestion failed.");
   };
 
-  const activeAppointmentsCount = appointments.filter(
-    (a) => a.status !== "cancelled",
-  ).length;
-  const openTicketsCount = tickets.filter((t) => t.status !== "closed").length;
+  const confirmPending = async () => {
+    const action = pending;
+    setPending(null);
+    if (action) await action.run();
+  };
 
   return (
     <aside className="workspace-panel">
       <div className="workspace-header">
         <div>
-          <h2>Live Workspace</h2>
-          <p>Auto-synced with Voice Agent actions</p>
+          <h2>Live workspace</h2>
+          <p>Updates automatically when the assistant acts</p>
         </div>
         <button
           type="button"
           className="icon-btn"
-          onClick={onRefreshAll}
+          onClick={() => void onRefreshAll()}
           disabled={isRefreshing}
-          title="Refresh live data"
+          title="Refresh"
+          aria-label="Refresh live data"
         >
           <RefreshCw size={15} className={isRefreshing ? "spin" : ""} />
         </button>
       </div>
 
       <div className="workspace-tabs" role="tablist">
-        <button
-          type="button"
-          className={activeTab === "appointments" ? "active" : ""}
-          onClick={() => onTabChange("appointments")}
-        >
-          <CalendarClock size={15} />
-          <span>Appointments</span>
-          <span className="count-badge">{activeAppointmentsCount}</span>
-        </button>
-
-        <button
-          type="button"
-          className={activeTab === "tickets" ? "active" : ""}
-          onClick={() => onTabChange("tickets")}
-        >
-          <LifeBuoy size={15} />
-          <span>Tickets</span>
-          <span className="count-badge">{openTicketsCount}</span>
-        </button>
-
-        <button
-          type="button"
-          className={activeTab === "doctors" ? "active" : ""}
-          onClick={() => onTabChange("doctors")}
-        >
-          <Stethoscope size={15} />
-          <span>Doctors</span>
-          <span className="count-badge">{doctors.length}</span>
-        </button>
-
-        <button
-          type="button"
-          className={activeTab === "knowledge" ? "active" : ""}
-          onClick={() => onTabChange("knowledge")}
-        >
-          <BookOpen size={15} />
-          <span>Knowledge</span>
-        </button>
+        {TABS.map(({ id, label, icon: Icon }) => {
+          const count = countFor(id);
+          const isActive = activeTab === id;
+          return (
+            <button
+              key={id}
+              type="button"
+              role="tab"
+              aria-selected={isActive}
+              className={isActive ? "active" : ""}
+              onClick={() => onTabChange(id)}
+            >
+              <Icon size={15} />
+              <span>{label}</span>
+              {count !== undefined && <span className="count-badge">{count}</span>}
+            </button>
+          );
+        })}
       </div>
-
-      {panelFeedback && (
-        <div className="success-banner">
-          <CheckCircle2 size={14} />
-          <span>{panelFeedback}</span>
-        </div>
-      )}
-      {panelError && <div className="error-banner">{panelError}</div>}
 
       <div className="workspace-body">
         {activeTab === "appointments" && (
           <div className="tab-content">
-            <div className="section-toolbar">
-              <span className="hint-text">
-                Try saying: &ldquo;Book an appointment tomorrow at 10 AM&rdquo;
-              </span>
+            <div className="toolbar-row">
+              <div className="segmented" role="group" aria-label="Filter appointments">
+                {APPT_FILTERS.map((f) => (
+                  <button
+                    key={f.id}
+                    type="button"
+                    aria-pressed={apptFilter === f.id}
+                    onClick={() => setApptFilter(f.id)}
+                  >
+                    {f.label}
+                  </button>
+                ))}
+              </div>
               <button
                 type="button"
-                className="ghost-btn"
-                onClick={() => onSendVoicePrompt("Show my upcoming appointments")}
+                className="ghost-btn sm"
+                onClick={() => void onSendVoicePrompt("Show my upcoming appointments")}
               >
-                Ask Agent
+                Ask assistant
               </button>
             </div>
 
-            {appointments.length === 0 ? (
-              <div className="empty-state">
-                <CalendarClock size={26} />
-                <p>No appointments yet.</p>
-                <button
-                  type="button"
-                  className="primary-btn sm"
-                  onClick={() =>
-                    onSendVoicePrompt("I want to book a doctor appointment")
-                  }
-                >
-                  Start Voice Booking
-                </button>
-              </div>
+            {isRefreshing && appointments.length === 0 ? (
+              <SkeletonList />
+            ) : visibleAppointments.length === 0 ? (
+              <EmptyState
+                icon={CalendarClock}
+                title={appointments.length === 0 ? "No appointments yet" : "Nothing in this view"}
+                body={
+                  appointments.length === 0
+                    ? "Book a visit by voice or pick a doctor from the Doctors tab."
+                    : "Try a different filter to see more appointments."
+                }
+                action={
+                  appointments.length === 0
+                    ? {
+                        label: "Book with assistant",
+                        onClick: () =>
+                          void onSendVoicePrompt("I want to book a doctor appointment"),
+                      }
+                    : undefined
+                }
+              />
             ) : (
               <div className="card-list">
-                {appointments.map((appt) => {
+                {visibleAppointments.map((appt) => {
                   const doc = appt.doctor_id ? doctorMap.get(appt.doctor_id) : null;
                   const isCancelled = appt.status === "cancelled";
+                  const when = formatISTDateTime(appt.appointment_at);
 
                   return (
-                    <div
-                      key={appt.id}
-                      className={`data-card ${isCancelled ? "muted" : ""}`}
-                    >
+                    <div key={appt.id} className={`data-card ${isCancelled ? "muted" : ""}`}>
                       <div className="card-top">
-                        <strong>
-                          {doc ? doc.name : `Doctor #${appt.doctor_id ?? "Unassigned"}`}
-                        </strong>
+                        <div>
+                          <strong>
+                            {doc ? doc.name : `Doctor #${appt.doctor_id ?? "unassigned"}`}
+                          </strong>
+                          {doc && <div className="specialty-text">{doc.specialty}</div>}
+                        </div>
                         <span className={`status-pill status-${appt.status}`}>
                           {appt.status}
                         </span>
                       </div>
                       <div className="card-meta">
                         <span>
-                          <Clock size={12} /> {formatISTDateTime(appt.appointment_at)} IST
+                          <Clock size={12} /> {when} IST
                         </span>
                         <span>Patient: {appt.patient_name}</span>
                         {appt.reason && <span>Reason: {appt.reason}</span>}
@@ -369,18 +419,24 @@ export function WorkspacePanel({
                             type="button"
                             className="ghost-btn sm"
                             onClick={() =>
-                              onSendVoicePrompt(
-                                `Reschedule my appointment ${appt.id}`,
-                              )
+                              void onSendVoicePrompt(`Reschedule my appointment ${appt.id}`)
                             }
                           >
-                            Reschedule via Agent
+                            Reschedule
                           </button>
                           <button
                             type="button"
                             className="danger-btn sm"
                             disabled={busyAction}
-                            onClick={() => handleCancelAppointment(appt.id)}
+                            onClick={() =>
+                              setPending({
+                                title: "Cancel this appointment?",
+                                description: `${doc ? doc.name : "This appointment"} on ${when} will be cancelled.`,
+                                confirmLabel: "Cancel appointment",
+                                tone: "danger",
+                                run: () => cancelAppointment(appt.id),
+                              })
+                            }
                           >
                             <XCircle size={13} /> Cancel
                           </button>
@@ -396,16 +452,26 @@ export function WorkspacePanel({
 
         {activeTab === "tickets" && (
           <div className="tab-content">
-            <div className="section-toolbar">
-              <span className="hint-text">
-                Try saying: &ldquo;Raise a ticket for billing issue&rdquo;
-              </span>
+            <div className="toolbar-row">
+              <div className="segmented" role="group" aria-label="Filter tickets">
+                {TICKET_FILTERS.map((f) => (
+                  <button
+                    key={f.id}
+                    type="button"
+                    aria-pressed={ticketFilter === f.id}
+                    onClick={() => setTicketFilter(f.id)}
+                  >
+                    {f.label}
+                  </button>
+                ))}
+              </div>
               <button
                 type="button"
                 className="ghost-btn sm"
                 onClick={() => setShowCreateTicket((v) => !v)}
+                aria-expanded={showCreateTicket}
               >
-                <Plus size={14} /> New Ticket
+                <Plus size={14} /> New ticket
               </button>
             </div>
 
@@ -414,13 +480,13 @@ export function WorkspacePanel({
                 <input
                   type="text"
                   required
-                  placeholder="Ticket subject"
+                  placeholder="Subject, e.g. Billing issue on last visit"
                   value={ticketSubject}
                   onChange={(e) => setTicketSubject(e.target.value)}
                 />
                 <textarea
                   required
-                  rows={2}
+                  rows={3}
                   placeholder="Describe the issue..."
                   value={ticketDesc}
                   onChange={(e) => setTicketDesc(e.target.value)}
@@ -428,43 +494,48 @@ export function WorkspacePanel({
                 <div className="inline-row">
                   <select
                     value={ticketPriority}
-                    onChange={(e) =>
-                      setTicketPriority(e.target.value as TicketPriority)
-                    }
+                    onChange={(e) => setTicketPriority(e.target.value as TicketPriority)}
+                    aria-label="Priority"
                   >
-                    <option value="low">Low Priority</option>
-                    <option value="medium">Medium Priority</option>
-                    <option value="high">High Priority</option>
-                    <option value="urgent">Urgent Priority</option>
+                    <option value="low">Low priority</option>
+                    <option value="medium">Medium priority</option>
+                    <option value="high">High priority</option>
+                    <option value="urgent">Urgent priority</option>
                   </select>
                   <button type="submit" className="primary-btn sm" disabled={busyAction}>
-                    Create
+                    Create ticket
                   </button>
                 </div>
               </form>
             )}
 
-            {tickets.length === 0 ? (
-              <div className="empty-state">
-                <LifeBuoy size={26} />
-                <p>No support tickets yet.</p>
-                <button
-                  type="button"
-                  className="primary-btn sm"
-                  onClick={() =>
-                    onSendVoicePrompt("I want to raise a support ticket")
-                  }
-                >
-                  Create via Voice Agent
-                </button>
-              </div>
+            {isRefreshing && tickets.length === 0 ? (
+              <SkeletonList />
+            ) : visibleTickets.length === 0 ? (
+              <EmptyState
+                icon={LifeBuoy}
+                title={tickets.length === 0 ? "No support tickets" : "Nothing in this view"}
+                body={
+                  tickets.length === 0
+                    ? "Raise a request here, or describe the issue to the assistant."
+                    : "Try a different status filter."
+                }
+                action={
+                  tickets.length === 0
+                    ? {
+                        label: "Raise via assistant",
+                        onClick: () => void onSendVoicePrompt("I want to raise a support ticket"),
+                      }
+                    : undefined
+                }
+              />
             ) : (
               <div className="card-list">
-                {tickets.map((ticket) => (
+                {visibleTickets.map((ticket) => (
                   <div key={ticket.id} className="data-card">
                     <div className="card-top">
                       <strong>
-                        #{ticket.id} — {ticket.subject}
+                        #{ticket.id} · {ticket.subject}
                       </strong>
                       <span className={`priority-pill prio-${ticket.priority}`}>
                         {ticket.priority}
@@ -476,25 +547,35 @@ export function WorkspacePanel({
                         className="compact-select"
                         value={ticket.status}
                         disabled={busyAction}
+                        aria-label={`Status for ticket ${ticket.id}`}
                         onChange={(e) =>
-                          handleUpdateTicket(ticket.id, {
+                          void updateTicket(ticket.id, {
                             status: e.target.value as TicketStatus,
                           })
                         }
                       >
-                        <option value="open">open</option>
-                        <option value="in_progress">in_progress</option>
-                        <option value="closed">closed</option>
+                        <option value="open">Open</option>
+                        <option value="in_progress">In progress</option>
+                        <option value="closed">Closed</option>
                       </select>
 
                       <button
                         type="button"
                         className="danger-btn sm"
                         disabled={busyAction}
-                        onClick={() => handleDeleteTicket(ticket.id)}
                         title="Delete ticket"
+                        onClick={() =>
+                          setPending({
+                            title: `Delete ticket #${ticket.id}?`,
+                            description:
+                              "This permanently removes the ticket and its history. This can't be undone.",
+                            confirmLabel: "Delete ticket",
+                            tone: "danger",
+                            run: () => deleteTicket(ticket.id),
+                          })
+                        }
                       >
-                        <Trash2 size={13} />
+                        <Trash2 size={13} /> Delete
                       </button>
                     </div>
                   </div>
@@ -506,29 +587,41 @@ export function WorkspacePanel({
 
         {activeTab === "doctors" && (
           <div className="tab-content">
-            <div className="section-toolbar">
-              <div className="date-picker-wrap">
-                <label htmlFor="slot-date">Slot Date (IST)</label>
+            <div className="toolbar-row">
+              <div className="search-box">
+                <Search size={14} />
                 <input
-                  id="slot-date"
-                  type="date"
-                  value={selectedDate}
-                  onChange={(e) => {
-                    const nextDate = e.target.value;
-                    setSelectedDate(nextDate);
-                    if (selectedDoctorId !== null) {
-                      handleLoadSlots(selectedDoctorId, nextDate);
-                    }
-                  }}
+                  type="search"
+                  placeholder="Search by name or specialty"
+                  aria-label="Search doctors"
+                  value={doctorQuery}
+                  onChange={(e) => setDoctorQuery(e.target.value)}
                 />
               </div>
               <button
                 type="button"
                 className="ghost-btn sm"
                 onClick={() => setShowAddDoctor((v) => !v)}
+                aria-expanded={showAddDoctor}
               >
-                <Plus size={14} /> Add Doctor
+                <Plus size={14} /> Add doctor
               </button>
+            </div>
+
+            <div className="date-picker-wrap">
+              <label htmlFor="slot-date">Slots for (IST)</label>
+              <input
+                id="slot-date"
+                type="date"
+                value={selectedDate}
+                onChange={(e) => {
+                  const nextDate = e.target.value;
+                  setSelectedDate(nextDate);
+                  if (selectedDoctorId !== null) {
+                    void handleLoadSlots(selectedDoctorId, nextDate);
+                  }
+                }}
+              />
             </div>
 
             {showAddDoctor && (
@@ -537,7 +630,7 @@ export function WorkspacePanel({
                   type="text"
                   required
                   minLength={2}
-                  placeholder="Doctor Name (e.g. Dr. Meera Nair)"
+                  placeholder="Doctor name, e.g. Dr. Meera Nair"
                   value={docName}
                   onChange={(e) => setDocName(e.target.value)}
                 />
@@ -545,7 +638,7 @@ export function WorkspacePanel({
                   type="text"
                   required
                   minLength={2}
-                  placeholder="Specialty (e.g. Cardiology)"
+                  placeholder="Specialty, e.g. Cardiology"
                   value={docSpecialty}
                   onChange={(e) => setDocSpecialty(e.target.value)}
                 />
@@ -556,72 +649,79 @@ export function WorkspacePanel({
                   onChange={(e) => setDocEmail(e.target.value)}
                 />
                 <button type="submit" className="primary-btn sm" disabled={busyAction}>
-                  Save Doctor
+                  Save doctor
                 </button>
               </form>
             )}
 
-            {doctors.length === 0 ? (
-              <div className="empty-state">
-                <Stethoscope size={26} />
-                <p>No doctors registered yet. Add one above to test booking!</p>
-              </div>
+            {isRefreshing && doctors.length === 0 ? (
+              <SkeletonList />
+            ) : visibleDoctors.length === 0 ? (
+              <EmptyState
+                icon={Stethoscope}
+                title={doctors.length === 0 ? "No doctors yet" : "No matches"}
+                body={
+                  doctors.length === 0
+                    ? "Add a doctor to start taking bookings."
+                    : "No doctor matches that search."
+                }
+              />
             ) : (
               <div className="card-list">
-                {doctors.map((doc) => (
-                  <div
-                    key={doc.id}
-                    className={`data-card ${selectedDoctorId === doc.id ? "selected" : ""}`}
-                  >
-                    <div className="card-top">
-                      <div>
-                        <strong>{doc.name}</strong>
-                        <div className="specialty-text">{doc.specialty}</div>
+                {visibleDoctors.map((doc) => {
+                  const isSelected = selectedDoctorId === doc.id;
+                  return (
+                    <div key={doc.id} className={`data-card ${isSelected ? "selected" : ""}`}>
+                      <div className="card-top">
+                        <div>
+                          <strong>{doc.name}</strong>
+                          <div className="specialty-text">{doc.specialty}</div>
+                        </div>
+                        <button
+                          type="button"
+                          className="ghost-btn sm"
+                          aria-expanded={isSelected}
+                          onClick={() => void handleLoadSlots(doc.id, selectedDate)}
+                        >
+                          {isSelected ? "Refresh slots" : "Check slots"}
+                        </button>
                       </div>
-                      <button
-                        type="button"
-                        className="ghost-btn sm"
-                        onClick={() => handleLoadSlots(doc.id, selectedDate)}
-                      >
-                        Check Slots
-                      </button>
-                    </div>
 
-                    {selectedDoctorId === doc.id && (
-                      <div className="slots-box">
-                        {loadingSlots ? (
-                          <span className="hint-text">Loading IST slots...</span>
-                        ) : availability && availability.available_slots.length > 0 ? (
-                          <>
-                            <span className="slots-caption">
-                              Tap a free slot to ask the Voice Agent to book it:
-                            </span>
-                            <div className="slots-grid">
-                              {availability.available_slots.map((slot) => (
-                                <button
-                                  key={slot}
-                                  type="button"
-                                  className="slot-chip"
-                                  onClick={() =>
-                                    onSendVoicePrompt(
-                                      `Book an appointment with ${doc.name} on ${selectedDate} at ${slot}`,
-                                    )
-                                  }
-                                >
-                                  {slot}
-                                </button>
-                              ))}
-                            </div>
-                          </>
-                        ) : (
-                          <span className="hint-text">
-                            No free slots on {selectedDate}.
-                          </span>
-                        )}
-                      </div>
-                    )}
-                  </div>
-                ))}
+                      {isSelected && (
+                        <div className="slots-box">
+                          {loadingSlots ? (
+                            <span className="hint-text">Loading slots...</span>
+                          ) : availability && availability.available_slots.length > 0 ? (
+                            <>
+                              <span className="slots-caption">
+                                {availability.available_slots.length} free slots. Select one to
+                                book it with the assistant.
+                              </span>
+                              <div className="slots-grid">
+                                {availability.available_slots.map((slot) => (
+                                  <button
+                                    key={slot}
+                                    type="button"
+                                    className="slot-chip"
+                                    onClick={() =>
+                                      void onSendVoicePrompt(
+                                        `Book an appointment with ${doc.name} on ${selectedDate} at ${slot}`,
+                                      )
+                                    }
+                                  >
+                                    {slot}
+                                  </button>
+                                ))}
+                              </div>
+                            </>
+                          ) : (
+                            <span className="hint-text">No free slots on {selectedDate}.</span>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
               </div>
             )}
           </div>
@@ -629,16 +729,22 @@ export function WorkspacePanel({
 
         {activeTab === "knowledge" && (
           <div className="tab-content">
-            <p className="hint-text">
-              Upload clinic policies, pricing, or FAQs into pgvector. Your Voice
-              Agent uses these immediately via RAG.
-            </p>
+            <div className="section-intro">
+              <BookOpen size={18} />
+              <div>
+                <strong>Teach the assistant</strong>
+                <p>
+                  Add clinic policies, pricing or FAQs. They are indexed right away and the
+                  assistant uses them to answer questions.
+                </p>
+              </div>
+            </div>
             <form className="inline-form" onSubmit={handleIngestSubmit}>
               <div className="input-with-mic">
                 <input
                   type="text"
                   required
-                  placeholder="Document Title (e.g. Clinic Refund Policy)"
+                  placeholder="Document title, e.g. Refund policy"
                   value={kbTitle}
                   onChange={(e) => setKbTitle(e.target.value)}
                 />
@@ -647,9 +753,8 @@ export function WorkspacePanel({
                     type="button"
                     className="mic-inline-btn"
                     title="Dictate title"
-                    onClick={() =>
-                      dictateOnce((text) => setKbTitle(text))
-                    }
+                    aria-label="Dictate title"
+                    onClick={() => dictateOnce((text) => setKbTitle(text))}
                   >
                     <Mic size={14} />
                   </button>
@@ -658,7 +763,7 @@ export function WorkspacePanel({
 
               <input
                 type="text"
-                placeholder="Source label (optional, e.g. policy-v2.pdf)"
+                placeholder="Source label (optional), e.g. policy-v2.pdf"
                 value={kbSource}
                 onChange={(e) => setKbSource(e.target.value)}
               />
@@ -666,8 +771,8 @@ export function WorkspacePanel({
               <div className="textarea-with-mic">
                 <textarea
                   required
-                  rows={5}
-                  placeholder="Paste or dictate policy/FAQ content here..."
+                  rows={6}
+                  placeholder="Paste or dictate the policy or FAQ text here..."
                   value={kbText}
                   onChange={(e) => setKbText(e.target.value)}
                 />
@@ -675,7 +780,8 @@ export function WorkspacePanel({
                   <button
                     type="button"
                     className="mic-inline-btn corner"
-                    title="Dictate document text"
+                    title="Dictate text"
+                    aria-label="Dictate text"
                     onClick={() =>
                       dictateOnce((text) =>
                         setKbText((prev) => (prev ? `${prev} ${text}` : text)),
@@ -688,12 +794,22 @@ export function WorkspacePanel({
               </div>
 
               <button type="submit" className="primary-btn" disabled={busyAction}>
-                Ingest into Vector Knowledge Base
+                Add to knowledge base
               </button>
             </form>
           </div>
         )}
       </div>
+
+      <ConfirmDialog
+        open={pending !== null}
+        title={pending?.title ?? ""}
+        description={pending?.description ?? ""}
+        confirmLabel={pending?.confirmLabel ?? "Confirm"}
+        tone={pending?.tone ?? "default"}
+        onConfirm={() => void confirmPending()}
+        onCancel={() => setPending(null)}
+      />
     </aside>
   );
 }
